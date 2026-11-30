@@ -47,6 +47,7 @@ CONF_ZOOM_LEVEL: Final = "zoom_level"
 CONF_CENTER_MODE: Final = "center_mode"
 CONF_CENTER_LATITUDE: Final = "center_latitude"
 CONF_CENTER_LONGITUDE: Final = "center_longitude"
+CONF_ENABLED_MAPS: Final = "enabled_maps"
 
 # https://www.knmi.nl/kennis-en-datacentrum/publicatie/handboek-waarnemingen
 # Tabel 6: Beschrijving weercodegenerator
@@ -246,6 +247,16 @@ DEFAULT_ZOOM_MARGIN = 0.50
 
 OPENFREEMAP_TILEJSON_URL: Final = "https://tiles.openfreemap.org/planet"
 VECTOR_TILE_MAX_ZOOM: Final = 14
+
+
+class MapType(StrEnum):
+    PRECIPITATION = "precipitation"
+    WIND = "wind"
+    HYBRID = "hybrid"
+
+
+DEFAULT_ENABLED_MAPS: Final = [MapType.PRECIPITATION.value, MapType.WIND.value]
+
 STANDARD_OSM_TILE_URL: Final = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 OSM_BACKGROUND_CACHE_TTL: Final = timedelta(days=7)
 OSM_CACHE_TTL_SECONDS: Final = int(OSM_BACKGROUND_CACHE_TTL.total_seconds())
