@@ -28,6 +28,7 @@ from .const import (
     CONF_MAP_PROVIDER,
     CONF_MAP_STYLE,
     CONF_MARK_LOCATIONS,
+    CONF_RADAR_RENDERING,
     CONF_RADAR_STYLE,
     CONF_ZOOM_LEVEL,
     DARK_RADAR_SCREEN_STRENGTH,
@@ -35,6 +36,7 @@ from .const import (
     DEFAULT_ENABLED_MAPS,
     DEFAULT_MAP_PROVIDER,
     DEFAULT_OSM_MAP_STYLE,
+    DEFAULT_RADAR_RENDERING,
     DEFAULT_RADAR_STYLE,
     DEFAULT_ZOOM_LEVEL,
     DOMAIN,
@@ -44,6 +46,7 @@ from .const import (
     MapProvider,
     MapType,
     OSMMapStyle,
+    RadarRendering,
     RadarStyle,
 )
 from .coordinator import NLWeatherConfigEntry
@@ -57,6 +60,7 @@ from .KNMI.osm import (
     fit_view_to_radar_extent,
     get_known_zones,
 )
+from .KNMI.radar_render import palette_for_style, render_radar_layer
 from .KNMI.wind import (
     WindObservation,
     WindParticleEngine,
@@ -71,6 +75,9 @@ _LOGGER = logging.getLogger(__name__)
 # BBOX in EPSG:3857 (Web Mercator). This is (49.14, 0.0, 54,68, 8.98) in EPSG:4326
 BACKGROUND_IMAGE_BBOX = (0.0, 6300000, 1000000, 7300000)
 BACKGROUND_IMAGE_BBOX_PARAM = ",".join(map(str, BACKGROUND_IMAGE_BBOX))
+# Radar frames rendered at the same time. More threads only fight over the GIL
+# and stall the event loop; two keep it responsive and finish fastest.
+FRAME_PROCESSING_CONCURRENCY = 2
 
 
 async def async_setup_entry(
@@ -127,6 +134,10 @@ class KNMICamera(Camera):
             CONF_RADAR_STYLE, DEFAULT_RADAR_STYLE
         )
         self._radar_style = RADAR_STYLES[self._radar_style_key]
+        self._radar_rendering = RadarRendering(
+            config_entry.options.get(CONF_RADAR_RENDERING, DEFAULT_RADAR_RENDERING)
+        )
+        self._rain_palette = palette_for_style(self._radar_style_key)
 
         self._zoom_level = config_entry.options.get(CONF_ZOOM_LEVEL, DEFAULT_ZOOM_LEVEL)
         self._center_mode = config_entry.options.get(
@@ -529,6 +540,34 @@ class PrecipitationRadarCam(KNMICamera):
             time += timedelta(minutes=10)
 
         time_to_image: dict[datetime, Image.Image] = {}
+        # Downloaded frames wait here; workers render the earliest one first in
+        # the executor, so downloading and rendering overlap, the event loop is
+        # never blocked, and a timeout drops the far end of the forecast rather
+        # than random frames.
+        ready: dict[datetime, io.BytesIO] = {}
+        downloads_done = False
+        wake = asyncio.Event()
+
+        async def worker() -> None:
+            while True:
+                if not ready:
+                    if downloads_done:
+                        return
+                    wake.clear()
+                    await wake.wait()
+                    continue
+                img_time = min(ready)
+                buf = ready.pop(img_time)
+                try:
+                    time_to_image[img_time] = await self.hass.async_add_executor_job(
+                        self._process_radar_frame, buf, img_time, ref_time
+                    )
+                except Exception:
+                    _LOGGER.exception("Error processing radar image")
+
+        workers = [
+            asyncio.create_task(worker()) for _ in range(FRAME_PROCESSING_CONCURRENCY)
+        ]
 
         _LOGGER.debug(f"Fetching {len(pending_tasks)} radar images")
 
@@ -538,23 +577,24 @@ class PrecipitationRadarCam(KNMICamera):
                 for completed_task in asyncio.as_completed(pending_tasks.keys()):
                     try:
                         img_time, buf = await completed_task
-                        time_to_image[img_time] = self._process_radar_frame(
-                            buf, img_time, ref_time
-                        )
                     except (TimeoutError, WMSException) as e:
                         _LOGGER.warning("Error processing radar image: %s", e)
                         continue
                     except Exception:
                         _LOGGER.exception("Error processing radar image")
-                        for task in pending_tasks:
-                            task.cancel()
                         break
+                    ready[img_time] = buf
+                    wake.set()
+                downloads_done = True
+                wake.set()
+                await asyncio.gather(*workers)
         except TimeoutError:
-            for task in pending_tasks:
-                task.cancel()
             _LOGGER.warning(
                 f"Retrieving radar images timed out after 7 seconds and {len(time_to_image)} radar frames"
             )
+        finally:
+            for task in (*pending_tasks, *workers):
+                task.cancel()
 
         _LOGGER.debug(f"Retrieved and processed {len(time_to_image)} radar frames")
         return time_to_image
@@ -565,15 +605,27 @@ class PrecipitationRadarCam(KNMICamera):
         img = Image.open(buf, formats=["PNG"]).convert("RGBA")
         del buf
 
-        if self._view_bbox != BACKGROUND_IMAGE_BBOX:
-            img = self._crop_radar_to_view(img)
-
         if self._label_layer is not None:
-            # Opaque radar with its original colours, labels and markers above it
-            img = Image.composite(img, self._background_image, img)
+            # Vector map: terrain, then the radar in the chosen rendering, then
+            # labels and markers
+            radar = render_radar_layer(
+                img,
+                self._radar_rendering,
+                self._rain_palette,
+                BACKGROUND_IMAGE_BBOX,
+                self._view_bbox,
+                self._background_image.size,
+                frame_index=int(img_time.timestamp() // 600),
+            )
+            img.close()
+            img = self._background_image.copy()
+            img.alpha_composite(radar)
             img.alpha_composite(self._label_layer)
-        elif self._map_provider == MapProvider.OSM:
-            img = self._tint_map_with_radar(img)
+        else:
+            if self._view_bbox != BACKGROUND_IMAGE_BBOX:
+                img = self._crop_radar_to_view(img)
+            if self._map_provider == MapProvider.OSM:
+                img = self._tint_map_with_radar(img)
 
         draw = ImageDraw.Draw(img)
         draw.text(
